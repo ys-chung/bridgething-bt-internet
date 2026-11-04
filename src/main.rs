@@ -300,12 +300,17 @@ impl SessionEventSink for EventLog {
 mod rfcomm {
   use bluer::{
     Address,
-    rfcomm::{SocketAddr, Stream},
+    rfcomm::{Security, SecurityLevel, Socket, SocketAddr, Stream},
   };
 
   pub async fn connect(mac: &str, channel: u8) -> anyhow::Result<Stream> {
     let address: Address = mac.parse()?;
-    Ok(Stream::connect(SocketAddr::new(address, channel)).await?)
+    let socket = Socket::new()?;
+    // At the default (low) level, a pairing this connect triggers is
+    // "no bonding": the link key is never stored and the pairing is lost on
+    // the next bluetoothd restart or reboot. Medium asks for general bonding.
+    socket.set_security(Security { level: SecurityLevel::Medium, key_size: 0 })?;
+    Ok(socket.connect(SocketAddr::new(address, channel)).await?)
   }
 }
 
