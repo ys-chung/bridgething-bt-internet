@@ -1,6 +1,8 @@
 """Bluetooth Classic discovery and numeric comparison through local BlueZ."""
 
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from dbus_fast import BusType, Message, MessageType, Variant
@@ -13,6 +15,8 @@ DEVICE = "org.bluez.Device1"
 CLASSIC = "org.bluez.Bearer.BREDR1"
 GATEWAY_UUID = "dead0000-854d-408e-81f0-fb6147f918fd"
 AGENT_PATH = "/bridgething/agent"
+_LOGGER = logging.getLogger(__name__)
+_PAIR_LOCK = asyncio.Lock()
 
 
 @dataclass(frozen=True)
@@ -30,14 +34,14 @@ def _bonded(interfaces) -> bool:
     return state is not None and state.value
 
 
-async def _set_property(bus, path, name, value):
+async def _set_property(bus, path, name, value, interface=DEVICE):
     await _call(
         bus,
         path,
         "org.freedesktop.DBus.Properties",
         "Set",
         "ssv",
-        [DEVICE, name, value],
+        [interface, name, value],
     )
 
 
@@ -61,6 +65,27 @@ async def _objects(bus):
     return (
         await _call(bus, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
     )[0]
+
+
+@asynccontextmanager
+async def _pairing_window(bus, path):
+    """Allow Linux to request a persistent key only during an explicit Pair."""
+    adapter = path.rsplit("/", 1)[0]
+    settings = (await _objects(bus))[adapter][ADAPTER]
+    if settings["Pairable"].value:
+        yield
+        return
+
+    # BlueZ also closes the window if Core exits before our finally block.
+    original = settings["PairableTimeout"]
+    await _set_property(bus, adapter, "PairableTimeout", Variant("u", 45), ADAPTER)
+    try:
+        await _set_property(bus, adapter, "Pairable", Variant("b", True), ADAPTER)
+        yield
+    finally:
+        # If disabling fails, leave the safety timeout in place.
+        await _set_property(bus, adapter, "Pairable", Variant("b", False), ADAPTER)
+        await _set_property(bus, adapter, "PairableTimeout", original, ADAPTER)
 
 
 async def discover() -> dict[str, Device]:
@@ -136,7 +161,7 @@ class PairingAgent(ServiceInterface):
 
     async def pair(self) -> bool:
         """Scope agent registration to a private, time-limited bus connection."""
-        async with asyncio.timeout(60):
+        async with asyncio.timeout(60), _PAIR_LOCK:
             bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
             try:
                 bus.export(AGENT_PATH, self)
@@ -157,15 +182,21 @@ class PairingAgent(ServiceInterface):
                         bus, path, "PreferredBearer", Variant("s", "bredr")
                     )
                 try:
-                    await _call(bus, path, DEVICE, "Pair")
+                    async with _pairing_window(bus, path):
+                        await _call(bus, path, DEVICE, "Pair")
                     async with asyncio.timeout(5):
                         while not _bonded((await _objects(bus)).get(path, {})):
                             await asyncio.sleep(0.25)
                 finally:
                     if change:
-                        await _set_property(
-                            bus, path, "PreferredBearer", Variant("s", previous)
-                        )
+                        try:
+                            await _set_property(
+                                bus, path, "PreferredBearer", Variant("s", previous)
+                            )
+                        except DBusError as err:
+                            # BlueZ can remove a failed, unbonded device immediately.
+                            # Preserve the original authentication error.
+                            _LOGGER.debug("Cannot restore bearer preference: %s", err)
                 await _set_property(bus, path, "Trusted", Variant("b", True))
                 return True
             finally:

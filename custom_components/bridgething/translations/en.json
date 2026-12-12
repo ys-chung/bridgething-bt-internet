@@ -6,7 +6,7 @@
         "data": {"mac": "Paired Bluetooth address (AA:BB:CC:DD:EE:FF)"}
       },
       "select": {
-        "description": "Select the Car Thing to connect to this gateway.",
+        "description": "Select your Car Thing. Pairing a new device temporarily enables pairing on the local adapter for up to 45 seconds.",
         "data": {"mac": "Car Thing"}
       },
       "confirm": {

@@ -211,7 +211,13 @@ async def test_dual_mode_pairing(monkeypatch, fail):
     path = adapter + "/dual"
     classic = {"Bonded": Variant("b", False)}
     objects = {
-        adapter: {bluez.ADAPTER: {"Powered": Variant("b", True)}},
+        adapter: {
+            bluez.ADAPTER: {
+                "Powered": Variant("b", True),
+                "Pairable": Variant("b", False),
+                "PairableTimeout": Variant("u", 0),
+            }
+        },
         path: {
             bluez.CLASSIC: classic,
             bluez.DEVICE: {
@@ -248,8 +254,46 @@ async def test_dual_mode_pairing(monkeypatch, fail):
             await agent.pair()
     else:
         assert await agent.pair()
-    expected = [("PreferredBearer", "bredr"), "Pair", ("PreferredBearer", "last-used")]
+    expected = [
+        ("PreferredBearer", "bredr"),
+        ("PairableTimeout", 45),
+        ("Pairable", True),
+        "Pair",
+        ("Pairable", False),
+        ("PairableTimeout", 0),
+        ("PreferredBearer", "last-used"),
+    ]
     if not fail:
         expected.append(("Trusted", True))
     assert actions == expected
     assert bus.disconnect.call_count == 2
+
+
+@pytest.mark.parametrize("pairable", [True, False])
+async def test_pairing_window_cancelled(monkeypatch, pairable):
+    from dbus_fast import Variant
+
+    adapter = "/org/bluez/hci0"
+    settings = {
+        "Pairable": Variant("b", pairable),
+        "PairableTimeout": Variant("u", 123),
+    }
+    monkeypatch.setattr(
+        bluez, "_objects", AsyncMock(return_value={adapter: {bluez.ADAPTER: settings}})
+    )
+    setter = AsyncMock()
+    monkeypatch.setattr(bluez, "_set_property", setter)
+    with pytest.raises(asyncio.CancelledError):
+        async with bluez._pairing_window(None, adapter + "/device"):
+            raise asyncio.CancelledError
+    actions = [(c.args[2], c.args[3].value) for c in setter.await_args_list]
+    assert actions == (
+        []
+        if pairable
+        else [
+            ("PairableTimeout", 45),
+            ("Pairable", True),
+            ("Pairable", False),
+            ("PairableTimeout", 123),
+        ]
+    )
