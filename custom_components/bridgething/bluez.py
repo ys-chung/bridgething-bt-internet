@@ -10,6 +10,8 @@ from dbus_fast.service import ServiceInterface, method
 
 ADAPTER = "org.bluez.Adapter1"
 DEVICE = "org.bluez.Device1"
+CLASSIC = "org.bluez.Bearer.BREDR1"
+GATEWAY_UUID = "dead0000-854d-408e-81f0-fb6147f918fd"
 AGENT_PATH = "/bridgething/agent"
 
 
@@ -18,6 +20,25 @@ class Device:
     path: str
     name: str
     paired: bool
+    preferred_bearer: str | None = None
+
+
+def _bonded(interfaces) -> bool:
+    """A BLE pairing alone cannot authenticate an RFCOMM connection."""
+    props = interfaces.get(CLASSIC, interfaces.get(DEVICE, {}))
+    state = props.get("Bonded", props.get("Paired"))
+    return state is not None and state.value
+
+
+async def _set_property(bus, path, name, value):
+    await _call(
+        bus,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        "ssv",
+        [DEVICE, name, value],
+    )
 
 
 async def _call(bus, path, interface, member, signature="", body=None):
@@ -72,16 +93,20 @@ async def discover() -> dict[str, Device]:
             devices = {}
             for path, interfaces in (await _objects(bus)).items():
                 props = interfaces.get(DEVICE)
-                if (
-                    not props
-                    or not path.startswith(adapter + "/")
-                    or "Class" not in props
-                ):
+                if not props or not path.startswith(adapter + "/"):
+                    continue
+                # Class is optional, especially when LE discovery ran first.
+                gateway = "UUIDs" in props and GATEWAY_UUID in props["UUIDs"].value
+                if CLASSIC not in interfaces and "Class" not in props and not gateway:
                     continue
                 name = props["Alias"].value
-                if name.casefold().startswith("car thing"):
+                if gateway or name.casefold().startswith("car thing"):
+                    preferred = props.get("PreferredBearer")
                     devices[props["Address"].value] = Device(
-                        path, name, props["Paired"].value
+                        path,
+                        name,
+                        _bonded(interfaces),
+                        preferred.value if preferred else None,
                     )
             return devices
         finally:
@@ -123,15 +148,25 @@ class PairingAgent(ServiceInterface):
                     "os",
                     [AGENT_PATH, "DisplayYesNo"],
                 )
-                await _call(bus, self.device.path, DEVICE, "Pair")
-                await _call(
-                    bus,
-                    self.device.path,
-                    "org.freedesktop.DBus.Properties",
-                    "Set",
-                    "ssv",
-                    [DEVICE, "Trusted", Variant("b", True)],
-                )
+                path = self.device.path
+                # Otherwise BlueZ may pick LE based on the last advertisement.
+                previous = self.device.preferred_bearer
+                change = previous is not None and previous != "bredr"
+                if change:
+                    await _set_property(
+                        bus, path, "PreferredBearer", Variant("s", "bredr")
+                    )
+                try:
+                    await _call(bus, path, DEVICE, "Pair")
+                    async with asyncio.timeout(5):
+                        while not _bonded((await _objects(bus)).get(path, {})):
+                            await asyncio.sleep(0.25)
+                finally:
+                    if change:
+                        await _set_property(
+                            bus, path, "PreferredBearer", Variant("s", previous)
+                        )
+                await _set_property(bus, path, "Trusted", Variant("b", True))
                 return True
             finally:
                 bus.disconnect()

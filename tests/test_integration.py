@@ -198,3 +198,58 @@ async def test_restart_after_crash(hass, tmp_path, monkeypatch):
     await wait_until(lambda: entry.runtime_data.data)
     assert pid != (state / "pid").read_text()
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_dual_mode_pairing(monkeypatch, fail):
+    """An LE bond and missing Class must not hide an unbonded Classic bearer."""
+    from unittest.mock import Mock
+
+    from dbus_fast import Variant
+
+    adapter = "/org/bluez/hci0"
+    path = adapter + "/dual"
+    classic = {"Bonded": Variant("b", False)}
+    objects = {
+        adapter: {bluez.ADAPTER: {"Powered": Variant("b", True)}},
+        path: {
+            bluez.CLASSIC: classic,
+            bluez.DEVICE: {
+                "Address": Variant("s", MAC),
+                "Alias": Variant("s", "Car Thing"),
+                "PreferredBearer": Variant("s", "last-used"),
+                "Paired": Variant("b", True),
+                "Bonded": Variant("b", True),
+            },
+        },
+    }
+    bus = Mock()
+    bus.connect = AsyncMock(return_value=bus)
+    monkeypatch.setattr(bluez, "MessageBus", Mock(return_value=bus))
+    monkeypatch.setattr(bluez, "_objects", AsyncMock(return_value=objects))
+    monkeypatch.setattr(bluez.asyncio, "sleep", AsyncMock())
+    actions = []
+
+    async def call(bus, obj, interface, member, signature="", body=None):
+        if member == "Set":
+            actions.append((body[1], body[2].value))
+        if member == "Pair":
+            actions.append("Pair")
+            if fail:
+                raise OSError("Pair failed")
+            classic["Bonded"] = Variant("b", True)
+
+    monkeypatch.setattr(bluez, "_call", call)
+    device = (await bluez.discover())[MAC]
+    assert not device.paired
+    agent = bluez.PairingAgent(device)
+    if fail:
+        with pytest.raises(OSError):
+            await agent.pair()
+    else:
+        assert await agent.pair()
+    expected = [("PreferredBearer", "bredr"), "Pair", ("PreferredBearer", "last-used")]
+    if not fail:
+        expected.append(("Trusted", True))
+    assert actions == expected
+    assert bus.disconnect.call_count == 2
