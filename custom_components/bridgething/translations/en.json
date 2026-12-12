@@ -1,0 +1,26 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "description": "Put your Car Thing in pairing mode and leave the address blank to scan for 10 seconds. If it is already paired with this host, you can enter its Bluetooth Classic address to skip scanning.",
+        "data": {"mac": "Paired Bluetooth address (AA:BB:CC:DD:EE:FF)"}
+      },
+      "select": {
+        "description": "Select the Car Thing to connect to this gateway.",
+        "data": {"mac": "Car Thing"}
+      },
+      "confirm": {
+        "description": "Does the Car Thing show **{pin}**? Only if it matches, confirm on the device and submit here within 30 seconds. Otherwise cancel."
+      }
+    },
+    "error": {
+      "invalid_mac": "Enter six hexadecimal pairs, for example AA:BB:CC:DD:EE:FF.",
+      "bluetooth": "Cannot scan. Check that the host has a powered local Bluetooth adapter and access to BlueZ.",
+      "no_devices": "No Car Thing found. Check pairing mode and try again, or enter the address of a paired device."
+    },
+    "abort": {
+      "already_configured": "This Car Thing is already configured.",
+      "pairing_failed": "Pairing failed or timed out. Put the Car Thing back in pairing mode and try again."
+    }
+  }
+}

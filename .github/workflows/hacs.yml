@@ -1,0 +1,76 @@
+name: HACS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: home-assistant/actions/hassfest@master
+      - uses: hacs/action@22.5.0
+        with:
+          category: integration
+          comment: false
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install -r requirements-test.txt
+      - run: ruff check custom_components scripts tests
+      - run: ruff format --check custom_components scripts tests
+      - run: python -m pytest -q
+      - run: cargo test --locked
+        env:
+          LIBOPUS_STATIC: "1"
+
+  package:
+    runs-on: ubuntu-24.04-arm
+    env:
+      LIBOPUS_STATIC: "1"
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add aarch64-unknown-linux-musl
+      - run: cargo build --release --locked --target aarch64-unknown-linux-musl
+      - run: python3 scripts/package.py
+      - name: Smoke test the packaged gateway on ARM64
+        timeout-minutes: 1
+        run: |
+          unzip -q dist/bridgething.zip -d "$RUNNER_TEMP/integration"
+          export DATA_DIR="$RUNNER_TEMP/state" CARTHING_MAC="00:00:00:00:00:00" GATEWAY_STATUS=1
+          python3 - <<'PY'
+          import os, pathlib, signal, subprocess, time
+          binary = pathlib.Path(os.environ["RUNNER_TEMP"], "integration", "bt-gateway")
+          with subprocess.Popen([binary]) as process:
+              try:
+                  time.sleep(3)
+                  assert pathlib.Path(os.environ["DATA_DIR"], "host-id").read_text()
+                  process.send_signal(signal.SIGINT)
+                  assert process.wait(timeout=10) == 0
+              finally:
+                  if process.poll() is None:
+                      process.kill()
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hacs-arm64
+          path: dist/bridgething.zip
+          if-no-files-found: error

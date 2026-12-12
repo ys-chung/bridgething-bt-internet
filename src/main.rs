@@ -13,7 +13,9 @@ use std::{
 
 use anyhow::Context;
 use bridgething_companion::{
-  api::{CapabilityFlags, CompanionBackends, CompanionConfig, CompanionSession, HostInfo, SessionEvent, SessionEventSink},
+  api::{
+    CapabilityFlags, CompanionBackends, CompanionConfig, CompanionSession, HostInfo, SessionEvent, SessionEventSink,
+  },
   backend::{HostClock, HostEnvironment, LinkDevice, LogLevel, LogSink, NativeHttp, NativeWs, SecretStore},
 };
 use bridgething_gateway::transport::FramedConnector;
@@ -55,6 +57,7 @@ impl Settings {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
   tracing_subscriber::fmt()
+    .with_writer(std::io::stderr)
     .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
     .init();
 
@@ -63,13 +66,15 @@ async fn main() -> anyhow::Result<()> {
   session.start().await?;
   tracing::info!(mac = %settings.mac, channel = settings.channel, "gateway session started");
 
-  tokio::select! {
+  let result = tokio::select! {
     result = keep_linked(&settings, &session) => result,
     _ = tokio::signal::ctrl_c() => {
       tracing::info!("shutting down");
       Ok(())
     }
-  }
+  };
+  session.stop().await;
+  result
 }
 
 async fn keep_linked(settings: &Settings, session: &Arc<CompanionSession>) -> anyhow::Result<()> {
@@ -99,7 +104,7 @@ async fn keep_linked(settings: &Settings, session: &Arc<CompanionSession>) -> an
       Err(error) => {
         failures += 1;
         // Log the first failure and then every 20th, so a long absence stays quiet.
-        if failures == 1 || failures % 20 == 0 {
+        if failures == 1 || failures.is_multiple_of(20) {
           tracing::info!(%error, failed_attempts = failures, "car thing not reachable; retrying");
         } else {
           tracing::debug!(%error, failed_attempts = failures, "car thing not reachable");
@@ -122,8 +127,17 @@ async fn held(session: &Arc<CompanionSession>, device_id: &str) -> bool {
     }
     tokio::time::sleep(LINK_POLL).await;
   }
+  // Reserve stdout for machine-readable link state when supervised by HA.
+  // An open RFCOMM socket alone doesn't mean the companion handshake succeeded.
+  let report = std::env::var("GATEWAY_STATUS").as_deref() == Ok("1");
+  if report {
+    println!("linked");
+  }
   while inner.is_linked(device_id) {
     tokio::time::sleep(LINK_POLL).await;
+  }
+  if report {
+    println!("disconnected");
   }
   true
 }
@@ -144,6 +158,7 @@ fn create_session(settings: &Settings) -> anyhow::Result<Arc<CompanionSession>> 
     log: Arc::new(TracingLog),
     audio: None,
     volume: None,
+    host_state: None,
     geo: None,
     notifications: None,
     phone: None,
@@ -153,6 +168,7 @@ fn create_session(settings: &Settings) -> anyhow::Result<Arc<CompanionSession>> 
     nlu: None,
     apple_music: None,
     image: None,
+    transcoder: None,
     model_validator: None,
     transfer_policy: None,
     connectivity: None,
@@ -205,7 +221,11 @@ impl HostEnvironment for Host {
   fn clock(&self) -> HostClock {
     let now = chrono::Local::now();
     HostClock {
-      tz_iana: iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_owned()),
+      tz_iana: std::env::var("TZ")
+        .ok()
+        .filter(|tz| !tz.is_empty())
+        .or_else(|| iana_time_zone::get_timezone().ok())
+        .unwrap_or_else(|| "UTC".to_owned()),
       locale: "en-US".to_owned(),
       unix_seconds: now.timestamp().max(0) as u64,
       utc_offset_minutes: (now.offset().local_minus_utc() / 60) as i16,
@@ -309,7 +329,10 @@ mod rfcomm {
     // At the default (low) level, a pairing this connect triggers is
     // "no bonding": the link key is never stored and the pairing is lost on
     // the next bluetoothd restart or reboot. Medium asks for general bonding.
-    socket.set_security(Security { level: SecurityLevel::Medium, key_size: 0 })?;
+    socket.set_security(Security {
+      level: SecurityLevel::Medium,
+      key_size: 0,
+    })?;
     Ok(socket.connect(SocketAddr::new(address, channel)).await?)
   }
 }
@@ -318,5 +341,46 @@ mod rfcomm {
 mod rfcomm {
   pub async fn connect(_mac: &str, _channel: u8) -> anyhow::Result<tokio::io::DuplexStream> {
     anyhow::bail!("RFCOMM is only supported on Linux")
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn companion_tracks_direct_link_and_reuses_identity() -> anyhow::Result<()> {
+    let settings = Settings {
+      mac: "AA:BB:CC:DD:EE:FF".into(),
+      channel: 1,
+      data_dir: std::env::temp_dir().join(format!("bt-gateway-{}", uuid::Uuid::now_v7())),
+      name: "test".into(),
+    };
+    let session = create_session(&settings)?;
+    session.start().await?;
+    let id = format!("bt:{}", settings.mac);
+    let (stream, device) = tokio::io::duplex(64 * 1024);
+    session
+      .connect_direct(
+        LinkDevice {
+          id: id.clone(),
+          name: "car thing".into(),
+        },
+        FramedConnector::new(stream),
+      )
+      .await;
+    assert!(session.session().is_linked(&id));
+    drop(device);
+    tokio::time::timeout(Duration::from_secs(5), async {
+      while session.session().is_linked(&id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+    })
+    .await?;
+    session.stop().await;
+    let saved = std::fs::read_to_string(settings.data_dir.join("host-id"))?;
+    assert_eq!(host_identifier(&settings.data_dir), saved);
+    std::fs::remove_dir_all(settings.data_dir)?;
+    Ok(())
   }
 }
