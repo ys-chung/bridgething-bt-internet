@@ -34,6 +34,7 @@ If scanning fails, check the adapter in Home Assistant and look for `bridgething
 ### Operation
 
 - Home Assistant starts one gateway per config entry, supplies its time zone and restarts a crashed process after 30 seconds. The gateway retries an out-of-range device automatically. Disable the entry to stop the process.
+- Gateway warnings appear in **Settings → System → Logs**. If the sensor stays off, select **Enable debug logging** on the integration's page to log each connection attempt and why it failed. It takes effect without a restart.
 - No separate container, access token, YAML configuration or compiler is required. For a manual installation, extract the contents of [bridgething.zip](https://github.com/ys-chung/bridgething-bt-internet/releases/latest/download/bridgething.zip) into `/config/custom_components/bridgething/` and restart Home Assistant.
 - The helper runs with Home Assistant's OS permissions. Only pair a device you trust. Its apps can make network requests through the host, including to local network destinations.
 - State, cache and secrets live under `/config/.storage/bridgething/<entry_id>/`. Removing the config entry deletes that data. The Bluetooth bond remains on the host.
