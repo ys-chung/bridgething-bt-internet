@@ -1,6 +1,7 @@
 """Exercise the custom integration with a real Home Assistant Core event loop."""
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -35,6 +36,9 @@ async def hass(tmp_path, monkeypatch):
 trap 'exit 0' INT
 echo $$ > "$DATA_DIR/pid"
 echo "$CARTHING_MAC $GATEWAY_STATUS $TZ" > "$DATA_DIR/env"
+printf '\033[2m2026-12-13T08:55:17Z\033[0m \033[33m WARN\033[0m bridgething: link failed\n' >&2
+echo "2026-12-13T08:55:19Z DEBUG bt_gateway: car thing not reachable" >&2
+echo "thread 'main' panicked" >&2
 echo linked
 while [ ! -e "$DATA_DIR/drop" ]; do sleep 0.05; done
 echo disconnected
@@ -57,13 +61,22 @@ while true; do sleep 0.05; done
     await hass.async_stop(force=True)
 
 
+def gateway_logs(caplog):
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == gateway.__name__
+    ]
+
+
 async def wait_until(predicate):
     async with asyncio.timeout(5):
         while not predicate():
             await asyncio.sleep(0.02)
 
 
-async def test_gateway(hass, tmp_path):
+async def test_gateway(hass, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger=gateway.__name__)
     flow = hass.config_entries.flow
     result = await flow.async_init(DOMAIN, context={"source": "user"})
     assert result["step_id"] == "user"
@@ -85,6 +98,13 @@ async def test_gateway(hass, tmp_path):
     assert (state / "env").read_text().strip() == f"{MAC} 1 {hass.config.time_zone}"
     (sensor,) = hass.states.async_all("binary_sensor")
     assert sensor.state == "on"
+    # The helper's stderr reaches HA's logger at its own level, without colour.
+    await wait_until(lambda: len(gateway_logs(caplog)) == 3)
+    assert gateway_logs(caplog) == [
+        (logging.WARNING, "bridgething: link failed"),
+        (logging.DEBUG, "bt_gateway: car thing not reachable"),
+        (logging.WARNING, "thread 'main' panicked"),
+    ]
     (state / "drop").touch()
     await wait_until(lambda: hass.states.get(sensor.entity_id).state == "off")
     assert await hass.config_entries.async_unload(entry.entry_id)
